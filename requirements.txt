@@ -1,0 +1,8 @@
+pytest==9.2.0
+pytest-playwright==0.10.0
+pytest-html==4.2.0
+pytest-xdist==3.8.0
+requests==2.34.2
+jsonschema==4.26.0
+Faker==40.69.0
+python-dotenv==1.2.4

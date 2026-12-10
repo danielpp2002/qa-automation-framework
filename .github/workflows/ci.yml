@@ -1,0 +1,114 @@
+name: QA Automation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 11 * * 1-5"   # Regresión programada: 6:00 a. m. hora Colombia, lunes a viernes
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Marcador de pytest (smoke, regression, api, ui, security, contract). Vacío = todas"
+        default: ""
+
+jobs:
+  tests:
+    name: Pruebas contra el sistema desplegado
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: helpdesk
+          POSTGRES_USER: helpdesk
+          POSTGRES_PASSWORD: helpdesk
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U helpdesk" --health-interval 5s --health-retries 10
+    env:
+      API_URL: http://localhost:8080
+      WEB_URL: http://localhost:4173
+    steps:
+      - name: Checkout del framework
+        uses: actions/checkout@v4
+
+      - name: Checkout del sistema bajo prueba (API)
+        uses: actions/checkout@v4
+        with:
+          repository: danielpp2002/helpdesk-api
+          path: sut/helpdesk-api
+
+      - name: Checkout del sistema bajo prueba (Web)
+        uses: actions/checkout@v4
+        with:
+          repository: danielpp2002/helpdesk-web
+          path: sut/helpdesk-web
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+          cache-dependency-path: sut/helpdesk-api/pom.xml
+
+      - name: Levantar helpdesk-api
+        working-directory: sut/helpdesk-api
+        env:
+          SEED_DEMO_DATA: "true"
+          JWT_SECRET: secreto-de-ci-con-mas-de-32-bytes-ok
+          CORS_ORIGINS: http://localhost:4173
+        run: |
+          ./mvnw -B -q package -DskipTests
+          nohup java -jar target/helpdesk-api-*.jar > ../api.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf $API_URL/actuator/health && break; sleep 2; done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Levantar helpdesk-web
+        working-directory: sut/helpdesk-web
+        env:
+          VITE_API_URL: http://localhost:8080
+        run: |
+          npm ci
+          npm run build
+          nohup npx vite preview --port 4173 --strictPort > ../web.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf $WEB_URL > /dev/null && break; sleep 1; done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Instalar dependencias del framework
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Ejecutar pruebas
+        run: |
+          SUITE="${{ github.event.inputs.suite }}"
+          MARKER_ARGS=()
+          if [ -n "$SUITE" ]; then MARKER_ARGS=(-m "$SUITE"); fi
+          python -m pytest "${MARKER_ARGS[@]}" -n 4 \
+            --html=reports/report.html --self-contained-html \
+            --junitxml=reports/junit.xml \
+            --tracing=retain-on-failure --screenshot=only-on-failure --output=reports/artifacts
+
+      - name: Resumen en GitHub
+        if: always()
+        run: python scripts/summary.py reports/junit.xml >> $GITHUB_STEP_SUMMARY
+
+      - name: Publicar reportes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-pruebas
+          path: reports/
+          retention-days: 14
+
+      - name: Logs del sistema bajo prueba
+        if: failure()
+        run: tail -n 200 sut/api.log sut/web.log
